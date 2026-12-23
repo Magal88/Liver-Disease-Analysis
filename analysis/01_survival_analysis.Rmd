@@ -1,0 +1,385 @@
+---
+title: "Survival and Competing Risks Analysis"
+author: "Magali Eisik"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, fig.path = "../figures/")
+```
+
+## I. Introduction
+
+Primary biliary cholangitis (PBC), previously known as primary biliary cirrhosis, is an autoimmune disease that slowly damages the bile ducts in the liver. When bile cannot flow normally, it builds up and injures the liver, which can lead to cirrhosis and liver failure (Mayo Clinic, 2026). D-penicillamine was tested as a possible treatment because it lowers copper levels in the liver and affects the immune system (Gong et al., 2004). To study its effect, the Mayo Clinic ran a randomized, placebo-controlled trial in patients with PBC between 1974 and 1984 (Dickson et al., 1989).
+
+
+
+## II. Methodology
+
+1) **Data cohort:** The dataset is *Cirrhosis Patient Survival Prediction*, from the UCI Machine Learning Repository (https://archive.ics.uci.edu/dataset/878).
+
+2) **Study population:** Only patients who were randomized to D-penicillamine or placebo are included in the treatment comparison.
+
+3) **Outcome:** The primary outcome is time from registration to death.
+
+4) **Statistical analysis:**
+    - Survival is estimated with Kaplan-Meier curves and compared with the log-rank test.
+    - Hazard ratios are estimated with Cox models, and the proportional hazards assumption is assessed.
+    - Cumulative incidence functions are used to account for transplantation as a competing risk.
+    
+## III. Exploratory Data Analysis
+
+### Load packages
+
+```{r load_packages, message=FALSE, warning=FALSE}
+library(tidyverse)   # data manipulation and visualization
+library(knitr)       # report tables
+library(kableExtra)  # table styling
+library(ggplot2)     # data visualization
+library(gridExtra)   # arrange multiple plots
+library(networkD3)   # Sankey plot
+library(survival)    # survival analysis
+library(ggsurvfit)   # Kaplan-Meier plots
+library(tidycmprsk)   # competing risks
+```
+
+### Load data
+
+The data are imported directly from the UCI URL, so the analysis can be reproduced without a local file.
+
+```{r load_data}
+url <- "https://archive.ics.uci.edu/static/public/878/data.csv"
+
+pbc<- read.csv(
+  url,
+  header = TRUE,
+  stringsAsFactors = FALSE,
+  na.strings = c("", "NA", "NaN", "NaNN")
+)
+
+# Dimensions
+num_rows <- nrow(pbc)
+num_cols <- ncol(pbc)
+```
+
+The dataset contains `r num_rows` observations and `r num_cols` variables.
+
+
+### Data Visualization
+
+```{r demographic, echo=FALSE}
+
+# Patients in the randomized trial
+pbc_trial <- pbc %>%
+  filter(!is.na(Drug)) %>%
+  mutate(
+    age_years = Age / 365.25,
+    outcome = case_when(
+      Status == "C"  ~ "Censored",
+      Status == "CL" ~ "Transplant",
+      Status == "D"  ~ "Death"
+    )
+  )
+
+p1 <- ggplot(pbc_trial, aes(x = age_years)) +
+  geom_histogram(fill = "steelblue", color = "black", bins = 20) +
+  labs(title = "Age Distribution", x = "Age (years)", y = "Frequency") +
+  theme_minimal()
+
+p2 <- ggplot(pbc_trial, aes(x = ifelse(Sex == "F", "Female", "Male"))) +
+  geom_bar(fill = "steelblue", color = "black") +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  scale_y_continuous(limits = c(0, 320), breaks = seq(0, 300, by = 50)) +
+  labs(title = "Gender", x = "Gender", y = "Count") +
+  theme_minimal()
+
+p3 <- ggplot(pbc_trial, aes(x = Drug)) +
+  geom_bar(fill = "steelblue", color = "black", width = 0.6) +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  scale_y_continuous(limits = c(0, 200), breaks = seq(0, 200, by = 25)) +
+  labs(title = "Treatment Group", x = "Treatment", y = "Count") +
+  theme_minimal()
+
+p4 <- ggplot(pbc_trial, aes(x = factor(Stage))) +
+  geom_bar(fill = "steelblue", color = "black") +
+  labs(title = "Disease Stage", x = "Stage", y = "Count") +
+  theme_minimal()
+
+grid.arrange(p1, p2, p3, p4, ncol = 2, top = "Patient Characteristics")
+```
+
+
+```{r lab_boxplots, echo=FALSE, fig.width=10, fig.height=8}
+p5 <- ggplot(pbc_trial, aes(x = Drug, y = Bilirubin)) +
+  geom_boxplot(fill = "lightblue", color = "black") +
+  scale_y_log10() +
+  labs(title = "Bilirubin", x = "", y = "mg/dl (log scale)") + theme_minimal()
+
+p6 <- ggplot(pbc_trial, aes(x = Drug, y = Albumin)) +
+  geom_boxplot(fill = "lightblue", color = "black") +
+  labs(title = "Albumin", x = "", y = "gm/dl") + theme_minimal()
+
+p7 <- ggplot(pbc_trial, aes(x = Drug, y = Copper)) +
+  geom_boxplot(fill = "lightblue", color = "black", na.rm = TRUE) +
+  labs(title = "Urine Copper", x = "", y = "ug/day") + theme_minimal()
+
+p8 <- ggplot(pbc_trial, aes(x = Drug, y = Prothrombin)) +
+  geom_boxplot(fill = "lightblue", color = "black", na.rm = TRUE) +
+  labs(title = "Prothrombin Time", x = "", y = "Seconds") + theme_minimal()
+
+grid.arrange(p5, p6, p7, p8, ncol = 2, top = "Laboratory Values by Treatment Group")
+```
+
+
+
+```{r outcome_plot, echo=FALSE}
+ggplot(pbc_trial, aes(x = Drug, fill = outcome)) +
+  geom_bar(position = "dodge", color = "black") +
+    scale_fill_manual(values = c("Censored" = "lightblue",
+                               "Transplant" = "steelblue",
+                               "Death" = "navy")) +
+  labs(title = "Outcome by Treatment Group",
+       x = "Treatment", y = "Number of patients", fill = "Outcome") +
+  theme_minimal()
+```
+
+
+```{r sankeyplot, echo=FALSE}
+# Count patients by treatment and outcome
+df_flow <- pbc_trial %>%
+  count(Drug, outcome)
+
+# Create node list
+nodes <- data.frame(name = unique(c(df_flow$Drug, df_flow$outcome)))
+
+links <- df_flow %>%
+  mutate(
+    source = match(Drug, nodes$name) - 1,
+    target = match(outcome, nodes$name) - 1
+  ) %>%
+  as.data.frame()
+
+# Plot
+sankeyNetwork(Links = links, Nodes = nodes,
+              Source = "source", Target = "target",
+              Value = "n", NodeID = "name",
+              fontSize = 13, nodeWidth = 30, units = "patients")
+```
+
+
+
+```{r stage_outcome, echo=FALSE}
+ggplot(pbc_trial, aes(x = factor(Stage), fill = outcome)) +
+  geom_bar(position = "fill", color = "black") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("Censored" = "lightblue",
+                               "Transplant" = "steelblue",
+                               "Death" = "navy")) +
+  labs(title = "Outcome by Disease Stage",
+       x = "Stage", y = "Percentage of patients", fill = "Outcome") +
+  theme_minimal()
+```
+
+
+
+## V. Survival Analysis
+
+### Kaplan-Meier curves
+
+```{r km_curves, echo=FALSE}
+pbc_trial <- pbc_trial %>%
+  mutate(
+    drug = relevel(factor(Drug), ref = "Placebo"),   # placebo = reference
+    time_years = N_Days / 365.25,
+    death = ifelse(Status == "D", 1, 0)
+  )
+
+km_fit <- survfit2(Surv(time_years, death) ~ drug, data = pbc_trial)
+km_fit                                # events and median survival
+summary(km_fit, times = c(1, 3, 5))   # survival at 1, 3 and 5 years
+
+ggsurvfit(km_fit, linewidth = 1) +
+  add_censor_mark() +
+  add_risktable() +
+  scale_color_manual(values = c("coral", "steelblue")) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(title = "Overall Survival by Treatment Group",
+       x = "Years since registration", y = "Survival probability")
+```
+
+
+
+**H₀:** S(t) is the same in both groups for all t.
+**H₁:** S(t) differs between the groups for at least one t.
+
+```{r survival_tests}
+# Log-rank test
+survdiff(Surv(time_years, death) ~ drug, data = pbc_trial, rho = 0)
+
+# Peto-Peto test
+survdiff(Surv(time_years, death) ~ drug, data = pbc_trial, rho = 1)
+```
+
+### Cox proportional hazards model
+
+```{r cox_models}
+# Model 1: treatment only (main analysis)
+cox_1 <- coxph(Surv(time_years, death) ~ drug, data = pbc_trial)
+summary(cox_1)
+
+# Model 2: adjusted for baseline prognostic factors
+cox_2 <- coxph(Surv(time_years, death) ~ drug + age_years + log(Bilirubin) +
+                 Albumin + log(Prothrombin), data = pbc_trial)
+summary(cox_2)
+
+# Likelihood ratio test for nested models
+anova(cox_1, cox_2)
+```
+
+### Proportional hazards assumption
+
+```{r ph_assumption}
+ph_test <- cox.zph(cox_2)
+ph_test
+plot(ph_test)
+```
+
+### Competing risks analysis
+
+Liver transplant was analyzed as a competing event, because it changes a
+patient's risk of death.
+
+```{r competing_risks, message=FALSE, warning=FALSE}
+
+pbc_trial <- pbc_trial %>%
+  mutate(event = factor(Status, levels = c("C", "CL", "D"),
+                        labels = c("Censored", "Transplant", "Death")))
+
+cif_fit <- tidycmprsk::cuminc(Surv(time_years, event) ~ drug, data = pbc_trial)
+cif_fit
+```
+
+
+
+
+## VI. Results
+
+The analysis included 312 patients, 154 in the placebo group and 158 in the
+D-penicillamine group. In total, 125 patients died (60 and 65, respectively).
+Median survival was 9.39 years with placebo and 8.99 years with D-penicillamine.
+The p-value of the log-rank test was 0.75, which is greater than the
+significance level (0.05). Therefore, H₀ is not rejected: no significant
+differences were found between the survival curves.
+
+In the Cox model, the HR of D-penicillamine with respect to placebo was 1.06
+(95% CI: 0.75-1.50). The interval includes 1, so the difference is not
+statistically significant. The same was observed in the adjusted model
+(HR = 0.88; 95% CI: 0.61-1.27). This model was globally significant (p < 0.001),
+and age, bilirubin, albumin, and prothrombin time were significant at the 5%
+level.
+
+With transplant as a competing event, no significant differences were found for
+death (p = 0.80) or transplant (p = 0.89).
+
+## VII. Discussion
+
+ Evidence was not found that D-penicillamine reduces mortality in patients with
+PBC. This agrees with a previous review of seven trials (Gong et al., 2004). The
+risk of death depended mainly on how advanced the disease was at the start of the
+study.
+
+The proportional hazards assumption was not met for prothrombin time (p = 0.016),
+so its HR should be interpreted with caution. Also, the 95% CI for the treatment
+was wide.
+
+
+## VIII. Appendix- Tables
+
+```{r table_one, echo=FALSE, message=FALSE, warning=FALSE}
+library(tableone)   # baseline table
+
+table_data <- pbc_trial %>%
+  transmute(Drug,
+            `Age (years)` = age_years,
+            Gender = ifelse(Sex == "F", "Female", "Male"),
+            Stage = factor(Stage),
+            `Bilirubin (mg/dl)` = Bilirubin,
+            `Albumin (gm/dl)` = Albumin,
+            `Urine copper (ug/day)` = Copper,
+            `Prothrombin time (s)` = Prothrombin)
+
+t1 <- CreateTableOne(vars = setdiff(names(table_data), "Drug"),
+                     strata = "Drug", data = table_data, test = FALSE)
+
+t1_output <- print(t1, showAllLevels = TRUE, printToggle = FALSE,
+                   nonnormal = c("Bilirubin (mg/dl)", "Urine copper (ug/day)",
+                                 "Prothrombin time (s)"))
+
+kable(t1_output,
+      caption = "<b>Table 1. Baseline Characteristics by Treatment Group</b>") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, background = "steelblue", color = "white", bold = TRUE) %>%
+  column_spec(1, bold = TRUE) %>%
+  footnote(general = "Values are n (%), mean (SD), or median [IQR].")
+```
+
+```{r table_survival, echo=FALSE}
+km_table <- summary(km_fit)$table
+surv_5y  <- summary(km_fit, times = 5)
+
+data.frame(
+  Treatment = c("Placebo", "D-penicillamine"),
+  Patients = km_table[, "records"],
+  Deaths = km_table[, "events"],
+  Median = sprintf("%.2f", km_table[, "median"]),
+  Survival_5y = sprintf("%.1f%% (%.1f-%.1f)", 100 * surv_5y$surv,
+                        100 * surv_5y$lower, 100 * surv_5y$upper)
+) %>%
+  kable(row.names = FALSE,
+        col.names = c("Treatment", "Patients", "Deaths",
+                      "Median survival (years)", "5-year survival (95% CI)"),
+        caption = "<b>Table 2. Overall Survival by Treatment Group</b>") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(0, background = "steelblue", color = "white", bold = TRUE)
+```
+
+```{r table_cox, echo=FALSE}
+# Same model as cox_2, with units that are easier to interpret
+cox_table <- coxph(Surv(time_years, death) ~ drug + age_years + log2(Bilirubin) +
+                     Albumin + I(log(Prothrombin) / log(1.1)), data = pbc_trial)
+
+broom::tidy(cox_table, exponentiate = TRUE, conf.int = TRUE) %>%
+  transmute(
+    Variable = c("D-penicillamine vs. placebo", "Age (per year)",
+                 "Bilirubin (per doubling)", "Albumin (per 1 gm/dl)",
+                 "Prothrombin time (per 10% increase)"),
+    HR = sprintf("%.2f", estimate),
+    CI = sprintf("%.2f-%.2f", conf.low, conf.high),
+    p = format.pval(p.value, digits = 2, eps = 0.001)
+  ) %>%
+  kable(col.names = c("Variable", "Hazard ratio", "95% CI", "p-value"),
+        caption = "<b>Table 3. Adjusted Cox Model for Mortality</b>") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(0, background = "steelblue", color = "white", bold = TRUE)
+```
+
+
+
+
+## References
+
+- Dickson, E., Grambsch, P., Fleming, T., Fisher, L., & Langworthy, A. (1989). *Cirrhosis Patient Survival Prediction* [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C5R02G
+
+- Gong, Y., Klingenberg, S. L., & Gluud, C. (2004). D-penicillamine for primary biliary cirrhosis. *Cochrane Database of Systematic Reviews*, (4), CD004789. https://doi.org/10.1002/14651858.CD004789.pub2
+
+- Mayo Clinic. (2026, May 6). *Primary biliary cholangitis (PBC): Symptoms and causes*. Mayo Clinic. https://www.mayoclinic.org/diseases-conditions/primary-biliary-cholangitis/symptoms-causes/syc-20376874
+
+
